@@ -1,69 +1,7 @@
-import "dotenv/config";
-import crypto from "crypto";
 import { writeFile } from "fs/promises";
+import { ghostGetAll, tinybirdPipe } from "./lib/ghost.js";
 
-const GHOST_ADMIN_URL = process.env.GHOST_URL || process.env.GHOST_ADMIN_URL;
-const GHOST_ADMIN_KEY = process.env.GHOST_ADMIN_KEY;
 const TIMEZONE = process.env.TIMEZONE || "Etc/UTC";
-
-if (!GHOST_ADMIN_URL || !GHOST_ADMIN_KEY) {
-  console.error("Set GHOST_URL (or GHOST_ADMIN_URL) and GHOST_ADMIN_KEY env vars first");
-  process.exit(1);
-}
-
-function generateAdminJwt(adminKey) {
-  const [id, secret] = adminKey.split(":");
-  if (!id || !secret) {
-    throw new Error("Invalid GHOST_ADMIN_KEY format, expected id:secret");
-  }
-
-  const header = {
-    alg: "HS256",
-    typ: "JWT",
-    kid: id
-  };
-
-  const now = Math.floor(Date.now() / 1000);
-  const payload = {
-    iat: now,
-    exp: now + 5 * 60,
-    aud: "/admin/"
-  };
-
-  const encodedHeader = Buffer.from(JSON.stringify(header)).toString("base64url");
-  const encodedPayload = Buffer.from(JSON.stringify(payload)).toString("base64url");
-  const unsigned = `${encodedHeader}.${encodedPayload}`;
-
-  const signature = crypto
-    .createHmac("sha256", Buffer.from(secret, "hex"))
-    .update(unsigned)
-    .digest("base64url");
-
-  return `${unsigned}.${signature}`;
-}
-
-async function ghostAdminRequest(endpoint, options = {}) {
-  const token = generateAdminJwt(GHOST_ADMIN_KEY);
-  const url = `${GHOST_ADMIN_URL.replace(/\/$/, "")}/ghost/api/admin${endpoint}`;
-
-  const res = await fetch(url, {
-    ...options,
-    headers: {
-      "Authorization": `Ghost ${token}`,
-      "Accept": "application/json",
-      "Accept-Version": "v5.0",
-      "Content-Type": "application/json",
-      ...(options.headers || {})
-    }
-  });
-
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`Ghost API ${res.status}: ${text}`);
-  }
-
-  return res.json();
-}
 
 function getDateRangeMonthsBack(monthsBack) {
   const now = new Date();
@@ -76,88 +14,24 @@ function getDateRangeMonthsBack(monthsBack) {
   return { startStr, endStr: end };
 }
 
-async function getTinybirdToken() {
-  const data = await ghostAdminRequest("/tinybird/token/", { method: "GET" });
-
-  const token = data.token || (data.tinybird && data.tinybird.token) || null;
-
-  if (!token) {
-    throw new Error(
-      "token response missing token. Raw: " +
-      JSON.stringify(data)
-    );
-  }
-
-  // decode the JWT payload to extract site_uuid from scopes.fixed_params.site_uuid
-  const parts = token.split(".");
-  if (parts.length !== 3) {
-    throw new Error("Invalid JWT format");
-  }
-
-  const payloadJson = JSON.parse(
-    Buffer.from(parts[1], "base64").toString("utf8")
-  );
-
-  let siteUUID = null;
-
-  if (Array.isArray(payloadJson.scopes)) {
-    for (const scope of payloadJson.scopes) {
-      if (scope.fixed_params && scope.fixed_params.site_uuid) {
-        siteUUID = scope.fixed_params.site_uuid;
-        break;
-      }
-    }
-  }
-
-  if (!siteUUID) {
-    throw new Error(
-      "Could not derive site_uuid from token payload. Payload: " +
-      JSON.stringify(payloadJson)
-    );
-  }
-
-  return { tinybirdToken: token, siteUUID };
-}
-
 async function getPostsLast12Months() {
-  const { startStr, endStr } = getDateRangeMonthsBack(12);
+  const { startStr } = getDateRangeMonthsBack(12);
 
-  // filter the posts published in the last 12 months
-  const filter = `published_at:>='${startStr}'`;
-
-  const data = await ghostAdminRequest(
-    `/posts/?limit=all&fields=id,uuid,title,slug,published_at&filter=${encodeURIComponent(filter)}`,
-    { method: "GET" }
-  );
-
-  return data.posts || [];
+  return ghostGetAll("/posts/", "posts", {
+    fields: "id,uuid,title,slug,published_at",
+    filter: `published_at:>='${startStr}'`
+  });
 }
 
-async function getPostKpisForPeriod(siteUUID, tinybirdToken, postUUID, startStr, endStr) {
-  const url = new URL("https://api.tinybird.co/v0/pipes/api_kpis.json");
-  url.searchParams.set("site_uuid", siteUUID);
-  url.searchParams.set("date_from", startStr);
-  url.searchParams.set("date_to", endStr);
-  url.searchParams.set("timezone", TIMEZONE);
-  url.searchParams.set("post_uuid", postUUID);
-  url.searchParams.set("from", "script");
-  url.searchParams.set("token", tinybirdToken);
-
-  const res = await fetch(url.toString(), {
-    method: "GET",
-    headers: {
-      "Accept": "application/json"
-    }
+async function getPostKpisForPeriod(postUUID, startStr, endStr) {
+  // rows of { date, visits, pageviews, ... }
+  return tinybirdPipe("api_kpis_v2", {
+    date_from: startStr,
+    date_to: endStr,
+    timezone: TIMEZONE,
+    post_uuid: postUUID,
+    from: "script"
   });
-
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`api_kpis error ${res.status}: ${text}`);
-  }
-
-  const json = await res.json();
-  // json.data is an array of rows: { date, visits, pageviews, ... }
-  return json.data || [];
 }
 
 // a simplistic CSV escaping, not perfect but it'll do
@@ -174,8 +48,6 @@ function escapeCsv(val) {
 
     const posts = await getPostsLast12Months();
     console.log(`Found ${posts.length} posts in last 12 months`);
-
-    const { tinybirdToken, siteUUID } = await getTinybirdToken();
 
     const aggregateResults = [];
     const dailyResults = [];
@@ -196,8 +68,6 @@ function escapeCsv(val) {
       const effectiveStartStr = effectiveStart.toISOString().slice(0, 10);
 
       const rows = await getPostKpisForPeriod(
-        siteUUID,
-        tinybirdToken,
         post.uuid,
         effectiveStartStr,
         endStr
